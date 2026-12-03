@@ -1,9 +1,14 @@
 name: Sync upstream
 
+# nj106/floorplan-3d 上游自动同步
+# git merge 上游 master，每天 03:07 UTC（GitHub 低负载时段）
+# 合并时 .github/workflows 一律保留 fork 自有版本：GITHUB_TOKEN 无 workflows
+# 权限，带入上游 workflows 变更的推送会被拒（2026-12-03 oci-helper 同类故障）。
+# 同步有变化时 dispatch 镜像构建并等它完成（GITHUB_TOKEN 的 push 不触发构建）。
+
 on:
   schedule:
-    # 每天北京时间 16:00 自动同步父项目
-    - cron: '7 3 * * *'
+    - cron: "7 3 * * *"
   workflow_dispatch:
 
 permissions:
@@ -12,9 +17,79 @@ permissions:
 jobs:
   sync:
     runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.merge.outputs.changed }}
+      sha: ${{ steps.merge.outputs.sha }}
     steps:
-      - name: Merge upstream master into fork master
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Merge upstream master
+        id: merge
+        run: |
+          git config user.name "github-actions"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/wy51ai/floorplan-3d.git
+          git fetch upstream master
+          before=$(git rev-parse HEAD)
+          git merge --no-commit --no-ff upstream/master || true
+          # workflows 之外的冲突不自动处理，直接失败等人看
+          if git diff --name-only --diff-filter=U | grep -qv '^\.github/workflows/'; then
+            echo "::error::同步合并在 workflows 之外有冲突，需人工处理"
+            git diff --name-only --diff-filter=U
+            exit 1
+          fi
+          # .github/workflows 还原为 fork 版本（上游新增的删掉、改动的还原）
+          { git diff --cached --name-only -- .github/workflows/; git diff --name-only --diff-filter=U -- .github/workflows/; } | sort -u | while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            if git cat-file -e "$before:$f" 2>/dev/null; then
+              git checkout "$before" -- "$f"
+            else
+              git rm -f --ignore-unmatch -- "$f"
+            fi
+          done
+          if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+            if git diff --cached --quiet "$before"; then
+              git merge --abort
+            else
+              git commit --no-edit
+            fi
+          fi
+          if ! git diff --quiet "$before" HEAD -- .github/workflows/; then
+            echo "::error::合并后 workflows 仍与 fork 版本不一致，拒绝推送"
+            exit 1
+          fi
+          if [ "$(git rev-parse HEAD)" != "$before" ]; then
+            git push origin HEAD:master
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: sync
+    if: needs.sync.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Dispatch image build and wait for it
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh api repos/${{ github.repository }}/merge-upstream -f branch=master
+          gh workflow run build-push.yml --repo "${{ github.repository }}" --ref master
+          run_id=""
+          for i in $(seq 1 12); do
+            sleep 10
+            run_id=$(gh run list --repo "${{ github.repository }}" --workflow=build-push.yml --limit 5 \
+              --json databaseId,headSha,event \
+              --jq "[.[] | select(.headSha == \"${{ needs.sync.outputs.sha }}\" and .event == \"workflow_dispatch\")][0].databaseId // empty")
+            [ -n "$run_id" ] && break
+          done
+          if [ -z "$run_id" ]; then
+            echo "::error::构建已 dispatch 但找不到对应运行记录"
+            exit 1
+          fi
+          gh run watch "$run_id" --repo "${{ github.repository }}" --exit-status
